@@ -1,7 +1,10 @@
 import { expect, it } from "vitest";
 
 import { analyzeJavaScriptSemantics } from "./javascriptSemanticAnalysis.js";
-import { acquisitionsFor } from "../../../tests/fixtures/javascriptSemanticAcquisitions.js";
+import { acquisitionsFor as sharedAcquisitionsFor } from "../../../tests/fixtures/javascriptSemanticAcquisitions.js";
+
+/** The enclosing function declares `p, ctx`, as the original wrapper did. */
+const acquisitionsFor = (body: string) => sharedAcquisitionsFor(body, "p, ctx");
 
 /**
  * `tls.connect` builds its secure context before it opens a socket, so a

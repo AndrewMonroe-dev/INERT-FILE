@@ -2,7 +2,10 @@ import { expect, it } from "vitest";
 
 import { analyzeCommonJsSemanticFixture } from "../../../tests/fixtures/javascriptCommonJsAnalysis.js";
 import { analyzeJavaScriptSemantics } from "./javascriptSemanticAnalysis.js";
-import { acquisitionsFor } from "../../../tests/fixtures/javascriptSemanticAcquisitions.js";
+import { acquisitionsFor as sharedAcquisitionsFor } from "../../../tests/fixtures/javascriptSemanticAcquisitions.js";
+
+/** The enclosing function declares `p`, as the original wrapper did. */
+const acquisitionsFor = (body: string) => sharedAcquisitionsFor(body, "p");
 
 /**
  * `net.connect` / `net.createConnection` / `tls.connect` validate `options.port`
