@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { nativeDispatchMetadataInputSchema } from "../domain/native/objcSwiftMetadata.js";
+import {
+  DEFAULT_OBJC_CLASS_DISCOVERY_RECORDS,
+  MAX_DISPATCH_METADATA_RECORDS,
+  nativeDispatchMetadataInputSchema,
+} from "../domain/native/objcSwiftMetadata.js";
 import { nativeProcedureInputSchema } from "../domain/native/nativeProcedureInput.js";
 import { inspectProcedureHardwareInstructionsInputSchema } from "../domain/firmware/hardwareInstructionChannels.js";
 import { decompileDirectoryInputSchema } from "./decompileDirectory.js";
@@ -23,7 +27,19 @@ export type CallRelationshipDirection = z.output<
 export const enhancedInputSchemas = {
   trace_native_values: nativeValueTraceInputSchema,
   inspect_native_dispatch_metadata: nativeDispatchMetadataInputSchema,
-  get_objc_classes: z.strictObject({ pattern: z.string().default("") }),
+  get_objc_classes: z.strictObject({
+    pattern: z.string().default(""),
+    max_records: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_DISPATCH_METADATA_RECORDS)
+      .describe(
+        `Records the metadata reader decodes per family while it reads the image's class list; class objects have their own allowance. Omitted: ${String(DEFAULT_OBJC_CLASS_DISCOVERY_RECORDS)}; at most ${String(MAX_DISPATCH_METADATA_RECORDS)}. When class_list_coverage reports max_records_reached below that maximum, retry with a larger value.`,
+      )
+      .optional(),
+    max_input_bytes: nativeDispatchMetadataInputSchema.shape.max_input_bytes,
+  }),
   get_objc_protocols: z.strictObject({}),
   batch_decompile: z.strictObject({
     addresses: z

@@ -10,6 +10,7 @@ import {
   readMachoDylibCommandFacts,
 } from "./machoDylibCommand.js";
 import {
+  isMachoZeroFillSection,
   machoSectionHeaderSize,
   readMachoSectionHeader,
 } from "./machoSectionHeader.js";
@@ -49,7 +50,58 @@ export interface Section {
   name: string;
   address: bigint;
   size: number;
+  /**
+   * Bytes from `address` that the file backs with one translation, at most
+   * `size`. A header may declare a section larger than its file bytes; record
+   * scans read only this prefix, so their work follows the admitted input.
+   */
+  fileBackedSize: number;
+  /**
+   * Why the section's own file offset and its segment's mapping disagree
+   * about its bytes; such a section has no established backing.
+   */
+  fileBackingConflict: string | null;
 }
+
+/**
+ * Records of `stride` bytes a section declares, how many its file bytes back,
+ * and why the rest cannot be read when they differ.
+ */
+export const sectionRecordSpan = (
+  section: Section,
+  stride: number,
+): {
+  readonly declared: number;
+  readonly backed: number;
+  readonly unbacked: string | null;
+} => {
+  const declared = Math.floor(section.size / stride);
+  if (section.fileBackingConflict !== null)
+    return { declared, backed: 0, unbacked: section.fileBackingConflict };
+  const backed = Math.floor(section.fileBackedSize / stride);
+  return {
+    declared,
+    backed,
+    unbacked:
+      backed === declared
+        ? null
+        : `${section.name} at ${hex(section.address)} declares ${String(declared)} records, but file bytes back only ${String(backed)}`,
+  };
+};
+
+/**
+ * Why the first `bytes` of a section are not established file bytes, or null
+ * when they are. Readers of a fixed-size section header use this, as record
+ * scans use {@link sectionRecordSpan}, so neither reads past the backing.
+ */
+export const sectionBackingGap = (
+  section: Section,
+  bytes: number,
+): string | null =>
+  section.fileBackingConflict ??
+  (section.fileBackedSize >= bytes
+    ? null
+    : `${section.name} at ${hex(section.address)} needs ${String(bytes)} bytes, but file bytes back only ${String(section.fileBackedSize)}`);
 
 /** Parsed little-endian 64-bit Mach-O layout for the selected architecture slice. */
 export interface MachoLayout {
@@ -174,8 +226,75 @@ export const parseMachoLayout = (
   }
   const complete = framing.finish();
   if (!complete.ok) throw malformedInput("macho", complete.error);
-  const { segments, sections, chained, binds, rebases, dylibs } = state;
+  const { segments, chained, binds, rebases, dylibs } = state;
   const mappings = createFileMappingIndex(state.mappings, state.zeroFills);
+  const translates = (address: bigint, size: number): boolean => {
+    try {
+      mappings.offset(address, size);
+      return true;
+    } catch (cause) {
+      if (cause instanceof BinaryFormatFailure) return false;
+      throw cause;
+    }
+  };
+  /** Longest prefix of the section that one file translation backs. */
+  const fileBackedSize = ({ address, size }: DeclaredSection): number => {
+    if (size === 0 || translates(address, size)) return size;
+    let backed = 0;
+    let unbacked = size;
+    while (unbacked - backed > 1) {
+      const middle = backed + Math.floor((unbacked - backed) / 2);
+      if (translates(address, middle)) backed = middle;
+      else unbacked = middle;
+    }
+    return backed;
+  };
+  /**
+   * A section's bytes are those its declaring segment maps for its address,
+   * and the image-wide map and the section's own header offset must name the
+   * same bytes. A zero-fill section, and one whose header offset is 0 (the
+   * Mach-O header itself, which stripped dSYM headers use), declares no file
+   * bytes, so it has no file backing whatever its segment maps.
+   */
+  const fileBackingConflict = (
+    section: DeclaredSection,
+    backedSize: number,
+  ): string | null => {
+    if (backedSize === 0) return null;
+    const name = `${section.name} at ${hex(section.address)}`;
+    const { segment } = section;
+    const relative = section.address - segment.address;
+    if (!segment.mapped || relative < 0n || relative >= segment.fileSize)
+      return `${name} lies outside the file bytes of the segment that declares it`;
+    const declared = Number(segment.fileOffset + relative);
+    const mapped = mappings.offset(section.address, 1) - state.slice;
+    if (mapped !== declared)
+      return `${name} is at file offset ${String(declared)} in the segment that declares it, but the image maps that address to file offset ${String(mapped)}`;
+    return section.fileOffset === declared
+      ? null
+      : `${name} declares file offset ${String(section.fileOffset)}, but its segment maps that address to file offset ${String(declared)}`;
+  };
+  const sections = state.sections.map((declared): Section => {
+    const declaresFileBytes = !declared.zeroFill && declared.fileOffset !== 0;
+    const imageBacked = declaresFileBytes ? fileBackedSize(declared) : 0;
+    const conflict = fileBackingConflict(declared, imageBacked);
+    // Bytes past the declaring segment's file range belong to another segment.
+    const segmentBacked = Math.max(
+      0,
+      Number(
+        declared.segment.fileSize -
+          (declared.address - declared.segment.address),
+      ),
+    );
+    return {
+      name: declared.name,
+      address: declared.address,
+      size: declared.size,
+      fileBackedSize:
+        conflict === null ? Math.min(imageBacked, segmentBacked) : 0,
+      fileBackingConflict: conflict,
+    };
+  });
   const offset = (address: bigint, size = 1): number => {
     try {
       return mappings.offset(address, size);
@@ -208,6 +327,25 @@ export const parseMachoLayout = (
   };
 };
 
+/** A section as its header declares it, before file backing is known. */
+type DeclaredSection = Omit<
+  Section,
+  "fileBackedSize" | "fileBackingConflict"
+> & {
+  /** Slice-relative file offset from the section header. */
+  readonly fileOffset: number;
+  readonly zeroFill: boolean;
+  /** File mapping of the segment command that declares the section. */
+  readonly segment: {
+    readonly address: bigint;
+    readonly fileSize: bigint;
+    /** Slice-relative. */
+    readonly fileOffset: bigint;
+    /** Whether the segment maps file bytes into the image. */
+    readonly mapped: boolean;
+  };
+};
+
 /** Load commands and fixup ranges collected while walking one slice. */
 interface LayoutState {
   readonly slice: number;
@@ -215,7 +353,7 @@ interface LayoutState {
   readonly segments: Segment[];
   readonly mappings: FileMapping[];
   readonly zeroFills: ZeroFillMapping[];
-  readonly sections: Section[];
+  readonly sections: DeclaredSection[];
   readonly dylibs: FixupCommands["dylibs"][number][];
   readonly binds: FixupCommands["binds"][number][];
   readonly rebases: FixupCommands["rebases"][number][];
@@ -288,13 +426,27 @@ const collectSegment = (
     );
     if (!parsedSection.ok)
       throw truncatedInput("macho", "Truncated section table");
-    const { nameBytes, address, size: sectionSize } = parsedSection.value;
+    const {
+      nameBytes,
+      address,
+      size: sectionSize,
+      offset: sectionOffset,
+      flags,
+    } = parsedSection.value;
     if (sectionSize > BigInt(Number.MAX_SAFE_INTEGER))
       throw malformedInput("macho", "Section size exceeds exact numeric range");
     state.sections.push({
       name: decodeMachoFixedName(nameBytes),
       address,
       size: Number(sectionSize),
+      fileOffset: sectionOffset,
+      zeroFill: isMachoZeroFillSection(flags),
+      segment: {
+        address: fileAddress,
+        fileSize,
+        fileOffset,
+        mapped: !unmapped && name !== "__PAGEZERO",
+      },
     });
   }
 };

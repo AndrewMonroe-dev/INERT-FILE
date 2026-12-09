@@ -10,10 +10,14 @@ import {
   readObjcPropertyList,
 } from "./AppleObjcProperties.js";
 import type { PointerResolution } from "../domain/apple/appleMachoFixups.js";
-import type { ObjcSwiftMetadata } from "../domain/native/objcSwiftMetadata.js";
+import type {
+  ObjcListMembership,
+  ObjcSwiftMetadata,
+} from "../domain/native/objcSwiftMetadata.js";
 import type { SwiftNominalReaders } from "./AppleSwiftNominalTypes.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { errorMessage } from "../kernel/errorMessage.js";
+import { ObjcListMemberships } from "./ObjcListMemberships.js";
 
 /** A failed list still owns the names read before its unreadable suffix. */
 export type ObjcProtocolListResult = Result<
@@ -61,14 +65,21 @@ export const createObjcProtocolReader = (input: {
   };
   result: ObjcSwiftMetadata;
   failures: string[];
+  /** Why protocols whose decoding stopped part way were left unread. */
+  unreadOwners: string[];
 }) => {
-  const { readers: read, result, failures } = input;
+  const { readers: read, result, failures, unreadOwners } = input;
   const visited = new Set<bigint>();
+  const memberships = new ObjcListMemberships<
+    ObjcSwiftMetadata["objc_protocol_records"][number]
+  >();
   const name = (address: bigint) => read.string(read.pointer(address + 8n));
   /** Own the list pointer field as well as the list's count and entries. */
   function* protocolEntries(
     field: bigint,
     onTruncated?: () => void,
+    /** Allowance of the list's owner; protocol records keep their own. */
+    admitEntry: () => boolean = read.admit,
   ): Generator<bigint, ObjcProtocolListResult, void> {
     const names: string[] = [];
     try {
@@ -82,7 +93,7 @@ export const createObjcProtocolReader = (input: {
           maximum: 20_000,
         });
       for (let index = 0n; index < count; index++) {
-        if (!read.admit()) {
+        if (!admitEntry()) {
           onTruncated?.();
           break;
         }
@@ -252,31 +263,42 @@ export const createObjcProtocolReader = (input: {
         optional_methods: optional,
         properties,
       });
-      result.objc_protocol_records.push({
-        name: protocolName,
-        adopted_protocols: adopted.ok ? adopted.value : adopted.error.names,
-        methods: required,
-        optional_methods: optional,
-        location: read.location(address),
-        decode:
-          decodeReasons.length === 0
-            ? { status: "decoded", reason: null }
-            : { status: "partial", reason: decodeReasons.join("; ") },
-        evidence: read.evidence(
-          address,
-          "Objective-C protocol declaration and encoded method lists; IMP fields are not handler targets",
-        ),
-      });
+      const protocolRecord: ObjcSwiftMetadata["objc_protocol_records"][number] =
+        {
+          name: protocolName,
+          adopted_protocols: adopted.ok ? adopted.value : adopted.error.names,
+          methods: required,
+          optional_methods: optional,
+          location: read.location(address),
+          decode:
+            decodeReasons.length === 0
+              ? { status: "decoded", reason: null }
+              : { status: "partial", reason: decodeReasons.join("; ") },
+          evidence: read.evidence(
+            address,
+            "Objective-C protocol declaration and encoded method lists; IMP fields are not handler targets",
+          ),
+        };
+      result.objc_protocol_records.push(protocolRecord);
+      memberships.decoded(address, protocolRecord);
     } catch (cause) {
       if (expectedAppleMetadataReadFailure(cause) === null) throw cause;
       failures.push(
         `Protocol 0x${address.toString(16)}: ${errorMessage(cause)}`,
       );
+      unreadOwners.push(
+        `protocol at 0x${address.toString(16)}: ${errorMessage(cause)}`,
+      );
     }
   }
 
-  /** Resume each declaration after its adopted declarations finish. */
-  const record = (address: bigint): void => {
+  /**
+   * Resume each declaration after its adopted declarations finish.
+   * `membership` is the listing slot's for a protocol read from the protocol
+   * list; an adopted protocol carries none.
+   */
+  const record = (address: bigint, membership?: ObjcListMembership): void => {
+    if (membership !== undefined) memberships.listed(address, membership);
     const pending = [readProtocol(address)];
     for (
       let current = pending.at(-1);
@@ -292,8 +314,9 @@ export const createObjcProtocolReader = (input: {
   const readList = (
     field: bigint,
     onTruncated?: () => void,
+    admitEntry?: () => boolean,
   ): ObjcProtocolListResult => {
-    const entries = protocolEntries(field, onTruncated);
+    const entries = protocolEntries(field, onTruncated, admitEntry);
     for (;;) {
       const next = entries.next();
       if (next.done) return next.value;
