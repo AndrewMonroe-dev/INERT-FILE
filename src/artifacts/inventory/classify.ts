@@ -60,6 +60,7 @@ import {
   hasTrailingZipArchive,
   zipRootPackageFormat,
 } from "../../domain/zipPackageFormat.js";
+import { hasCorebootCbfsEofMasterHeader } from "../../domain/firmware/corebootCbfs.js";
 import { artifactFormatDescriptor } from "../artifactFormats.js";
 import { admitEsp8266ImageHeader } from "../../domain/firmware/espImage.js";
 import { espImageReaderFailure } from "../EspImageArtifactReader.js";
@@ -480,14 +481,17 @@ const classifyRootFormat = async (
     classificationEvidence,
     archiveBytes,
   ).format;
-  // Only bytes no other format claims may lead a located ZIP, so an
-  // executable with an appended archive keeps its executable classification.
+  // Only bytes no other format claims (including ISO 9660, DfuSe, and native
+  // executable headers) may fall back to trailer-located Coreboot CBFS or ZIP.
   if (
     (format === "file" || format === "unknown") &&
-    !claimsExecutableHeader(evidence.prefix, archiveBytes) &&
-    (await hasTrailingZipArchive(archiveBytes, read))
-  )
-    return zipRootPackageFormat(lower);
+    !claimsExecutableHeader(evidence.prefix, archiveBytes)
+  ) {
+    if (await hasCorebootCbfsEofMasterHeader(archiveBytes, read))
+      return "coreboot-cbfs";
+    if (await hasTrailingZipArchive(archiveBytes, read))
+      return zipRootPackageFormat(lower);
+  }
   if (["elf", "pe", "mach-o", "mach-o-universal"].includes(format)) {
     const embeddedProbe = await classifyEmbeddedExecutablePackage(
       embeddedProbes,
